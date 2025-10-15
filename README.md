@@ -10,11 +10,11 @@ Vitorio Paciulo
 
 Tutor(a):
 
-Nome do Tutor
+Ana Cristina dos Santos
 
 Coordenador(a):
 
-Nome do Coordenador
+André Godoi Chiovato
 
 🧾 Descrição
 
