@@ -1,0 +1,306 @@
+# IAgro.py — cadastro + Oracle (MERGE) + QR Code (PNG/PDF) + utilidades do JSON
+import os
+import csv
+import json
+import re
+import unicodedata
+import argparse
+from pathlib import Path
+from datetime import datetime, date, timezone
+
+import oracledb
+import qrcode
+from reportlab.pdfgen import canvas
+from reportlab.lib.pagesizes import A6
+from reportlab.lib.units import mm
+
+# (opcional) carregar .env da mesma pasta do arquivo
+try:
+    from dotenv import load_dotenv
+    from pathlib import Path as _Path
+    load_dotenv(dotenv_path=_Path(__file__).with_name(".env"))
+except Exception:
+    pass
+
+# ================== CONFIG ==================
+ORACLE_DSN  = os.getenv("ORACLE_DSN",  "oracle.fiap.com.br:1521/ORCL")
+ORACLE_USER = os.getenv("ORACLE_USER", "rm567895")
+ORACLE_PASS = os.getenv("ORACLE_PASS", "101102")
+
+ORIGEM_FIXA      = os.getenv("ORIGEM_FIXA", "Fazenda Boa Terra - SP")
+DATA_SAIDA_AUTO  = True   # se False, grava NULL em DATA_SAIDA
+# ===========================================
+
+DATA_DIR = Path("data"); DATA_DIR.mkdir(exist_ok=True)
+LABELS_DIR = Path("labels"); LABELS_DIR.mkdir(exist_ok=True)
+ARQ_JSON = DATA_DIR / "lotes.json"
+
+# ------------- utilidades -------------
+def carregar_json(path: Path):
+    if not path.exists():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))
+
+def salvar_json(path: Path, dados):
+    path.write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
+
+def conectar_oracle():
+    try:
+        return oracledb.connect(user=ORACLE_USER, password=ORACLE_PASS, dsn=ORACLE_DSN)
+    except Exception as e:
+        print("⚠️  Erro de conexão Oracle:", e)
+        return None
+
+def to_upper(s: str) -> str:
+    return s.strip().upper()
+
+def slug_produto(produto: str) -> str:
+    # remove acentos, símbolos, troca por hífen e deixa UPPER
+    s = unicodedata.normalize("NFD", produto)
+    s = s.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^A-Za-z0-9]+", "-", s).strip("-").upper()
+
+def gerar_codigo_lote(produto: str) -> str:
+    base = slug_produto(produto)  # já fica UPPER e sem acento
+    agora = datetime.now().strftime('%Y%m%d-%H%M%S-%f')  # evita colisão
+    return f"{base}-{agora}"
+
+# ------------- QR Code -------------
+def gerar_qrcode_png(lote: dict) -> Path:
+    """Gera QR Code com o JSON do lote (compacto) -> PNG em labels/."""
+    payload = {
+        "cod_lote": lote["cod_lote"],
+        "produto": lote["produto"],
+        "origem": lote["origem"],
+        "destino": lote["destino"],
+        "data_colheita": lote["data_colheita"],
+        "data_saida": lote["data_saida"],
+        "responsavel": lote["responsavel"],
+        "transportadora": lote["transportadora"],
+        "placa": lote["placa"],
+        "criado_em": lote["criado_em"],
+        "_schema": "iagro.lote.v1"
+    }
+    data_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    qr = qrcode.QRCode(version=None, box_size=10, border=2)
+    qr.add_data(data_str); qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    out_path = LABELS_DIR / f"{lote['cod_lote']}.png"
+    img.save(out_path)
+    return out_path
+
+def gerar_etiqueta_pdf(qr_png_path: Path) -> Path:
+    """Cria PDF A6 com apenas o QR centralizado."""
+    pdf_path = qr_png_path.with_suffix(".pdf")
+    c = canvas.Canvas(str(pdf_path), pagesize=A6)
+    page_w, page_h = A6
+    margin = 8 * mm
+    qr_size = min(page_w, page_h) - 2 * margin
+    x = (page_w - qr_size) / 2
+    y = (page_h - qr_size) / 2
+    c.drawImage(str(qr_png_path), x, y, width=qr_size, height=qr_size,
+                preserveAspectRatio=True, mask='auto')
+    c.showPage(); c.save()
+    return pdf_path
+
+# ------------- Oracle (MERGE / upsert) -------------
+def gravar_lote_oracle(lote: dict) -> bool:
+    """
+    Upsert pelo COD_LOTE: se existir, atualiza; senão, insere.
+    """
+    conn = conectar_oracle()
+    if not conn:
+        return False
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            MERGE INTO LOTES t
+            USING (
+                SELECT :cod_lote AS COD_LOTE,
+                       :origem   AS ORIGEM,
+                       :destino  AS DESTINO,
+                       :dc       AS DC_STR,
+                       :ds       AS DS_STR,
+                       :resp     AS RESPONSAVEL,
+                       :transp   AS TRANSPORTADORA,
+                       :placa    AS PLACA,
+                       :criado   AS CRIADO
+                FROM dual
+            ) s
+            ON (t.COD_LOTE = s.COD_LOTE)
+            WHEN MATCHED THEN
+              UPDATE SET t.ORIGEM = s.ORIGEM,
+                         t.DESTINO = s.DESTINO,
+                         t.DATA_COLHEITA = CASE WHEN s.DC_STR IS NOT NULL THEN TO_DATE(s.DC_STR,'YYYY-MM-DD') ELSE NULL END,
+                         t.DATA_SAIDA    = CASE WHEN s.DS_STR IS NOT NULL THEN TO_DATE(s.DS_STR,'YYYY-MM-DD') ELSE NULL END,
+                         t.RESPONSAVEL   = s.RESPONSAVEL,
+                         t.TRANSPORTADORA= s.TRANSPORTADORA,
+                         t.PLACA         = s.PLACA
+            WHEN NOT MATCHED THEN
+              INSERT (COD_LOTE, ORIGEM, DESTINO, DATA_COLHEITA, DATA_SAIDA,
+                      RESPONSAVEL, TRANSPORTADORA, PLACA, CRIADO_EM)
+              VALUES (s.COD_LOTE, s.ORIGEM, s.DESTINO,
+                      CASE WHEN s.DC_STR IS NOT NULL THEN TO_DATE(s.DC_STR,'YYYY-MM-DD') ELSE NULL END,
+                      CASE WHEN s.DS_STR IS NOT NULL THEN TO_DATE(s.DS_STR,'YYYY-MM-DD') ELSE NULL END,
+                      s.RESPONSAVEL, s.TRANSPORTADORA, s.PLACA,
+                      TO_TIMESTAMP_TZ(:criado_ts, 'YYYY-MM-DD"T"HH24:MI:SS.FF TZH:TZM'))
+        """, {
+            "cod_lote": lote["cod_lote"],
+            "origem": lote.get("origem"),
+            "destino": lote.get("destino"),
+            "dc": lote.get("data_colheita"),
+            "ds": lote.get("data_saida"),
+            "resp": lote.get("responsavel"),
+            "transp": lote.get("transportadora"),
+            "placa": lote.get("placa"),
+            "criado": lote.get("criado_em"),
+            "criado_ts": lote.get("criado_em"),
+        })
+        conn.commit()
+        return True
+    except Exception as e:
+        print("⚠️  Erro ao gravar no Oracle:", e)
+        return False
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+# ------------- utilidades de visualização (JSON) -------------
+def _format_table(rows, headers):
+    # formata uma tabela simples no terminal
+    col_w = [len(h) for h in headers]
+    for r in rows:
+        for i, val in enumerate(r):
+            col_w[i] = max(col_w[i], len(str(val)))
+    line = "+".join("-" * (w + 2) for w in col_w)
+    def fmt_row(r):
+        return "|".join(" " + str(v).ljust(w) + " " for v, w in zip(r, col_w))
+    out = []
+    out.append(line); out.append(fmt_row(headers)); out.append(line)
+    for r in rows:
+        out.append(fmt_row(r))
+    out.append(line)
+    return "\n".join(out)
+
+def listar_lotes(limit=None):
+    dados = carregar_json(ARQ_JSON)
+    if not dados:
+        print("Nenhum lote cadastrado ainda."); return
+    dados_sorted = sorted(dados, key=lambda d: d.get("criado_em",""), reverse=True)
+    if limit: dados_sorted = dados_sorted[:limit]
+    headers = ["COD_LOTE","PRODUTO","DESTINO","DATA_COLHEITA","DATA_SAIDA","PLACA"]
+    rows = [
+        (d["cod_lote"], d["produto"], d.get("destino") or "", d["data_colheita"], d.get("data_saida") or "", d.get("placa") or "")
+        for d in dados_sorted
+    ]
+    print(_format_table(rows, headers))
+
+def buscar_lotes(termo: str):
+    termo = termo.strip().upper()
+    dados = carregar_json(ARQ_JSON)
+    filtrados = []
+    for d in dados:
+        if (termo in d["cod_lote"].upper()
+            or termo in d["produto"].upper()
+            or termo in (d.get("destino") or "").upper()):
+            filtrados.append(d)
+    if not filtrados:
+        print(f"Nenhum lote encontrado para: {termo}"); return
+    headers = ["COD_LOTE","PRODUTO","DESTINO","DATA_COLHEITA","PLACA"]
+    rows = [(d["cod_lote"], d["produto"], d.get("destino") or "", d["data_colheita"], d.get("placa") or "") for d in filtrados]
+    print(_format_table(rows, headers))
+
+def exportar_csv(caminho: Path = DATA_DIR / "lotes.csv"):
+    dados = carregar_json(ARQ_JSON)
+    if not dados:
+        print("Nada para exportar (JSON vazio)."); return
+    campos = ["cod_lote","produto","origem","destino","data_colheita","data_saida","responsavel","transportadora","placa","criado_em"]
+    with open(caminho, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=campos)
+        w.writeheader()
+        for d in dados:
+            w.writerow({k: d.get(k,"") for k in campos})
+    print(f"CSV exportado em: {caminho}")
+
+# ------------- fluxo principal -------------
+def registrar_lote_simplificado():
+    print("\n=== Cadastro de Lote — com QR e etiqueta PDF ===")
+    produto        = to_upper(input("Produto (ex: TOMATE ITALIANO): "))
+    destino        = to_upper(input("Destino (ex: CEAGESP / SÃO PAULO): "))
+    responsavel    = to_upper(input("Responsável pela colheita/expedição: "))
+    transportadora = to_upper(input("Transportadora: "))
+    placa          = to_upper(input("Placa do veículo: "))
+
+    # validações mínimas (todos obrigatórios agora)
+    if not (produto and destino and responsavel and transportadora and placa):
+        print("⚠️  Produto, Destino, Responsável, Transportadora e Placa são obrigatórios.")
+        return
+
+    cod_lote   = gerar_codigo_lote(produto)
+    hoje_str   = date.today().strftime("%Y-%m-%d")
+    data_saida = hoje_str if DATA_SAIDA_AUTO else None
+
+    lote = {
+        "cod_lote":       cod_lote,
+        "produto":        produto,           # já vem em MAIÚSCULAS
+        "origem":         ORIGEM_FIXA.upper(),  # força origem em MAIÚSCULAS também
+        "destino":        destino,
+        "data_colheita":  hoje_str,
+        "data_saida":     data_saida,
+        "responsavel":    responsavel,
+        "transportadora": transportadora,
+        "placa":          placa,
+        "criado_em":      datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+    }
+
+    # salva local (JSON)
+    registros = carregar_json(ARQ_JSON)
+    registros.append(lote)
+    salvar_json(ARQ_JSON, registros)
+
+    # grava no Oracle (MERGE)
+    ok = gravar_lote_oracle(lote)
+
+    # gera QR + etiqueta PDF
+    qr_png = gerar_qrcode_png(lote)
+    pdf_path = gerar_etiqueta_pdf(qr_png)
+
+    print("\n--- Lote registrado ---")
+    for k, v in lote.items():
+        print(f"{k}: {v}")
+    print(f"\n🧾 Etiqueta PDF: {pdf_path}")
+    print("\n✅ Gravado no Oracle com sucesso." if ok
+          else "\n⚠️  Não foi possível gravar no Oracle agora. Ficou salvo no JSON local.")
+
+# ------------- CLI (subcomandos) -------------
+def main():
+    parser = argparse.ArgumentParser(description="IAgro - Rastreabilidade de Lotes")
+    sub = parser.add_subparsers(dest="cmd", required=False)
+
+    sub.add_parser("cadastrar", help="Cadastrar um novo lote (gera QR e etiqueta PDF)")
+    p_listar = sub.add_parser("listar", help="Listar lotes do JSON")
+    p_listar.add_argument("--limit", type=int, default=None, help="Quantidade máxima de linhas")
+
+    p_buscar = sub.add_parser("buscar", help="Buscar por COD_LOTE/PRODUTO/DESTINO")
+    p_buscar.add_argument("termo", help="Ex.: TOMATE ou CEAGESP ou CODIGO")
+
+    p_export = sub.add_parser("exportar", help="Exportar JSON para CSV (Excel)")
+    p_export.add_argument("--out", default=str(DATA_DIR / "lotes.csv"), help="Caminho do CSV (padrão: data/lotes.csv)")
+
+    args = parser.parse_args()
+
+    if args.cmd in (None, "cadastrar"):
+        registrar_lote_simplificado()
+    elif args.cmd == "listar":
+        listar_lotes(limit=args.limit)
+    elif args.cmd == "buscar":
+        buscar_lotes(args.termo)
+    elif args.cmd == "exportar":
+        exportar_csv(Path(args.out))
+    else:
+        parser.print_help()
+
+if __name__ == "__main__":
+    main()
